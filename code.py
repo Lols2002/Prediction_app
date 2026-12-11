@@ -8,11 +8,12 @@ Le script exporte aussi la table et la chaîne DONNEES_B64 à coller dans l'app.
 """
 import subprocess, sys
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'gdown'], check=False) # gdown sert à lire le Drive de l'équipe
-import base64, gzip, time, warnings
+import base64, contextlib, gzip, io, time, warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+import streamlit as st
 import matplotlib.pyplot as plt
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
@@ -313,9 +314,16 @@ def main():
         ax.set_title(f'{NOMS_PAYS[p]} : test 2024-2026')
         ax.legend()
     plt.tight_layout()
-    plt.show()
+    st.pyplot(fig)
     return df
 
 
-if __name__ == '__main__':
-    main()
+# Point d'entrée Streamlit : le calcul tourne quand on clique, et sa sortie texte s'affiche dans la page
+st.set_page_config(page_title='Gaz -> électricité : préparation', layout='wide')
+st.title('Gaz et électricité : données et modèle')
+if st.button('Lancer le calcul'):
+    sortie = io.StringIO()
+    with st.spinner('Téléchargements et calculs en cours (plusieurs minutes la première fois)...'):
+        with contextlib.redirect_stdout(sortie):
+            main()
+    st.code(sortie.getvalue())
