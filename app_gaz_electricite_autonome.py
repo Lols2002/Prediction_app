@@ -1,6 +1,8 @@
 """Gaz -> électricité, France et Allemagne : tableau de bord et simulateur (autonome).
 
 Aucun fichier à côté : les données sont embarquées dans ce fichier.
+Modèle aligné sur le notebook : dates strictes (prix J-1, J-7, ... ; gaz J-2, J-7, ... ;
+éolien, solaire, nucléaire à J-2 ; consommation prévue du jour J).
 Lancer : pip install streamlit plotly scikit-learn pandas numpy, puis
     streamlit run app_gaz_electricite_autonome.py
 """
@@ -2303,13 +2305,14 @@ DONNEES_B64 = (
 def charger():
     raw = pd.read_csv(io.BytesIO(gzip.decompress(base64.b64decode(DONNEES_B64))), parse_dates=['date'])
     df = raw.set_index('date').sort_index()
-    df['charge_FR_J'] = df['conso_prevue_FR_J'] - df['eolien_FR_J'] - df['solaire_FR_J']
-    df['charge_DE_J'] = df['conso_prevue_DE_J'] - df['eolien_DE_J'] - df['solaire_DE_J']
     for p in ['FR', 'DE']:
-        for k in [1, 7]:
+        for k in [1, 7, 14, 21, 28]:
             df[f'elec{p}_J{k}'] = df[f'elec_{p}'].shift(k)
-        df[f'nucleaire_{p}_J2'] = df[f'nucleaire_{p}'].shift(2)
-    for k in [2, 7]:
+        # éolien, solaire, nucléaire : valeur de J-2, connue avant l'enchère (pas la valeur du jour J)
+        for v in ['eolien', 'solaire', 'nucleaire']:
+            df[f'{v}_{p}_J2'] = df[f'{v}_{p}'].shift(2)
+        df[f'charge_{p}_J'] = df[f'conso_prevue_{p}_J'] - df[f'eolien_{p}_J2'] - df[f'solaire_{p}_J2']
+    for k in [2, 7, 14, 21, 28]:
         df[f'gaz_J{k}'] = df['gaz'].shift(k)   # gaz J-1 clôture après l'enchère -> J-2
     df['an_cos'] = np.cos(2 * np.pi * df.index.dayofyear / 365.25)
     df['an_sin'] = np.sin(2 * np.pi * df.index.dayofyear / 365.25)
@@ -2328,19 +2331,20 @@ MIX_DISPO = 'conso_FR' in df.columns
 # SPÉCIFICATIONS (cellule 5 du notebook) ET ÉVALUATION (cellule 7)
 #====================================================================================================
 def specs_pour(p):
-    lags = [f'elec{p}_J1', f'elec{p}_J7']
-    gaz_vars = ['gaz_J2', 'gaz_J7']
+    lags = [f'elec{p}_J{k}' for k in [1, 7, 14, 21, 28]]
+    gaz_vars = [f'gaz_J{k}' for k in [2, 7, 14, 21, 28]]
     calendrier = ['an_cos', 'an_sin', 'sem_cos', 'sem_sin']
-    nuc = [f'nucleaire_{p}_J2']
+    renouv = [f'eolien_{p}_J2', f'solaire_{p}_J2', f'nucleaire_{p}_J2']
+    charge = [f'charge_{p}_J', f'nucleaire_{p}_J2']
     if p == 'FR':
         return {
-            'base': lags + gaz_vars + calendrier + ['conso_prevue_FR_J', 'eolien_FR_J', 'solaire_FR_J'] + nuc,
-            'charge résiduelle': lags + gaz_vars + calendrier + ['charge_FR_J'] + nuc,
+            'base': lags + gaz_vars + calendrier + [f'conso_prevue_{p}_J'] + renouv,
+            'charge résiduelle': lags + gaz_vars + calendrier + charge,
         }
     return {
-        'sans demande': lags + gaz_vars + calendrier + ['eolien_DE_J', 'solaire_DE_J'] + nuc,
-        'base': lags + gaz_vars + calendrier + ['conso_prevue_DE_J', 'eolien_DE_J', 'solaire_DE_J'] + nuc,
-        'charge résiduelle': lags + gaz_vars + calendrier + ['charge_DE_J'] + nuc,
+        'sans demande': lags + gaz_vars + calendrier + renouv,
+        'base': lags + gaz_vars + calendrier + [f'conso_prevue_{p}_J'] + renouv,
+        'charge résiduelle': lags + gaz_vars + calendrier + charge,
     }
 
 
@@ -2406,6 +2410,27 @@ def bilan_test(p):
         'MAE_J7': mean_absolute_error(naive[f'elec_{p}'], naive[f'elec{p}_J7']),
     }
     return out
+
+
+@st.cache_data
+def reapprentissage(p, nom):
+    """Ré-apprentissage chaque mois sur 2024-2026 : on apprend sur tout ce qui précède le mois prédit."""
+    specs = specs_pour(p)
+    v = specs[nom]
+    data = donnees(p, specs)
+    y = f'elec_{p}'
+    test = data.loc['2024-01-01':]
+    prev = []
+    for mois in pd.period_range('2024-01', test.index.max().to_period('M'), freq='M'):
+        b = test.loc[str(mois)]
+        if len(b):
+            avant = data.loc[:mois.start_time - pd.Timedelta(days=1)]
+            mm = LinearRegression().fit(avant[v], avant[y])
+            prev.append(pd.Series(mm.predict(b[v]), index=b.index))
+    prev = pd.concat(prev)
+    reel = test.loc[prev.index, y]
+    return {'MAE': mean_absolute_error(reel, prev), 'R2': r2_score(reel, prev),
+            'RMSE': float(np.sqrt(mean_squared_error(reel, prev)))}
 
 
 #====================================================================================================
@@ -2536,6 +2561,9 @@ with onglet_modele:
     tab_test = pd.DataFrame({nom: {'MAE': round(b['MAE'], 1), 'R²': round(b['R2'], 2), 'RMSE': round(b['RMSE'], 1)}
                              for nom, b in bilan.items()}).T
     st.dataframe(tab_test)
+    rl = reapprentissage(p, 'base')
+    st.write(f"Ré-apprentissage chaque mois sur 2024-2026 (spécification « base ») : MAE {rl['MAE']:.1f}, "
+             f"R² {rl['R2']:.2f}, RMSE {rl['RMSE']:.1f}.")
     st.write(f"Prix moyen sur la période de test : {naif['prix_moyen']:.1f} €/MWh. "
              f"Référence « hier » : MAE {naif['MAE_hier']:.1f}. Référence « il y a 7 jours » : MAE {naif['MAE_J7']:.1f}.")
 
@@ -2551,7 +2579,7 @@ with onglet_modele:
 
 #====================================================================================================
 # ONGLET 5 : LE SIMULATEUR
-# Le gaz de J-2 et J-7 reçoit la même valeur. Les autres entrées sont par défaut
+# Le gaz de J-2 à J-28 reçoit la même valeur ; les prix de J-14 à J-28 sont ceux de fin d'historique. Les autres entrées sont par défaut
 # la médiane du même mois sur les 60 derniers jours du même mois.
 #====================================================================================================
 with onglet_simulateur:
@@ -2560,7 +2588,7 @@ with onglet_simulateur:
     col1, col2 = st.columns([1, 2])
 
     jour = pd.Timestamp(col1.date_input('Jour simulé', value=pd.Timestamp('2026-06-15').date()))
-    gaz_val = col1.slider('Gaz à J−2 et J−7 (€/MWh)', 5, 150, int(round(df['gaz'].dropna().iloc[-1])))
+    gaz_val = col1.slider('Gaz, même valeur de J−2 à J−28 (€/MWh)', 5, 150, int(round(df['gaz'].dropna().iloc[-1])))
     serie_prix = df[f'elec_{p}'].dropna()
     prix_j1 = col1.number_input('Prix de la veille J−1 (€/MWh)', 0.0, 500.0, float(round(serie_prix.iloc[-1], 1)), 0.5)
     prix_j7 = col1.number_input('Prix à J−7 (€/MWh)', 0.0, 500.0, float(round(serie_prix.iloc[-7], 1)), 0.5)
@@ -2570,27 +2598,28 @@ with onglet_simulateur:
         return float(round(meme_mois[c].median(), 1))
     conso = col1.number_input(f'Consommation prévue {pays_nom} J (GW)', 0.0, 200.0,
                               median_mois(f'conso_prevue_{p}_J'), 0.5)
-    eol = col1.number_input(f'Éolien prévu {pays_nom} J (GW)', 0.0, 200.0, median_mois(f'eolien_{p}_J'), 0.5)
-    sol = col1.number_input(f'Solaire prévu {pays_nom} J (GW)', 0.0, 200.0, median_mois(f'solaire_{p}_J'), 0.5)
-    nuc = col1.number_input(f'Nucléaire {pays_nom} à J−2 (GW)', 0.0, 200.0, median_mois(f'nucleaire_{p}'), 0.5)
+    eol = col1.number_input(f'Éolien {pays_nom} à J−2 (GW)', 0.0, 200.0, median_mois(f'eolien_{p}_J2'), 0.5)
+    sol = col1.number_input(f'Solaire {pays_nom} à J−2 (GW)', 0.0, 200.0, median_mois(f'solaire_{p}_J2'), 0.5)
+    nuc = col1.number_input(f'Nucléaire {pays_nom} à J−2 (GW)', 0.0, 200.0, median_mois(f'nucleaire_{p}_J2'), 0.5)
 
-    scenario = {
-        'gaz_J2': gaz_val, 'gaz_J7': gaz_val,
+    scenario = {f'gaz_J{k}': gaz_val for k in [2, 7, 14, 21, 28]}
+    scenario.update({f'elec{p}_J{k}': float(serie_prix.iloc[-k]) for k in [14, 21, 28]})
+    scenario.update({
         f'elec{p}_J1': prix_j1, f'elec{p}_J7': prix_j7,
-        f'conso_prevue_{p}_J': conso, f'eolien_{p}_J': eol, f'solaire_{p}_J': sol,
+        f'conso_prevue_{p}_J': conso, f'eolien_{p}_J2': eol, f'solaire_{p}_J2': sol,
         f'charge_{p}_J': conso - eol - sol,
         f'nucleaire_{p}_J2': nuc,
         'an_cos': np.cos(2 * np.pi * jour.dayofyear / 365.25),
         'an_sin': np.sin(2 * np.pi * jour.dayofyear / 365.25),
         'sem_cos': np.cos(2 * np.pi * jour.dayofweek / 7),
         'sem_sin': np.sin(2 * np.pi * jour.dayofweek / 7),
-    }
+    })
     prix_prevu = m.predict(pd.DataFrame([scenario])[variables])[0]
     col1.metric('Électricité prévue (€/MWh)', f'{prix_prevu:.0f}', border=True)
 
     grille = pd.DataFrame([scenario] * 100)
-    grille['gaz_J2'] = np.linspace(5, 150, 100)
-    grille['gaz_J7'] = grille['gaz_J2']
+    for k in [2, 7, 14, 21, 28]:
+        grille[f'gaz_J{k}'] = np.linspace(5, 150, 100)
     fig = px.line(x=grille['gaz_J2'], y=m.predict(grille[variables]),
                   labels={'x': 'gaz (€/MWh)', 'y': 'électricité prévue (€/MWh)'},
                   title=f'{pays_nom}, le {jour.date()} ({nom_spec})')
